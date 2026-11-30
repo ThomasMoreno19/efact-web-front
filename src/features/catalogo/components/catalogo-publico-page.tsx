@@ -32,6 +32,7 @@ import {
 } from '@/features/articulo/utils/articulo-stock-status';
 import { Input } from '@/components/ui/input';
 import { CatalogoRegistroDetalleModal } from '@/features/catalogo/components/catalogo-registro-detalle-modal';
+import { CatalogoArticuloNoEncontradoModal } from '@/features/catalogo/components/catalogo-articulo-no-encontrado-modal';
 import { CatalogoShareButton } from '@/features/catalogo/components/catalogo-share-button';
 import { getCatalogoPublicoPage } from '@/features/catalogo/services/catalogo-publico.service';
 import { createPedidoPublico } from '@/features/catalogo/services/pedido-publico.service';
@@ -91,6 +92,35 @@ const EMPTY_FILTER: CatalogoFiltroLista = {
 
 const EMPTY_CATEGORY_IDS = { marcaIds: [], rubroIds: [] };
 
+function getCatalogoProductCodeFromQr(value: string) {
+  try {
+    const url = new URL(value);
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      !/^\/[^/]+\/catalogo\/?$/.test(url.pathname)
+    ) {
+      return null;
+    }
+    const codigoInterno = url.searchParams.get('producto');
+    if (!codigoInterno || !/^\d+$/.test(codigoInterno)) return null;
+    const numericCode = Number(codigoInterno);
+    return Number.isSafeInteger(numericCode) && numericCode <= 2_147_483_647
+      ? String(numericCode)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isHttpUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 interface CatalogoFiltroCategoria {
   id: string;
   categoria: 'marcas' | 'rubros';
@@ -135,6 +165,11 @@ export function CatalogoPublicoPage({
   const [sharedDetailToOpen, setSharedDetailToOpen] = useState<string | null>(
     initialOpenArticleDetails ? initialArticleCode ?? null : null,
   );
+  const [scannedArticle, setScannedArticle] = useState<CatalogoRegistroPublico | null>(null);
+  const [showScanNotFound, setShowScanNotFound] = useState(false);
+  const [scannedArticleMessage, setScannedArticleMessage] = useState<string | null>(null);
+  const [scanResumeSignal, setScanResumeSignal] = useState(0);
+  const scanLookupSequence = useRef(0);
   const [filters, setFilters] = useState<Record<CatalogoListaPublica, CatalogoFiltroLista>>({
     articulos: { ...EMPTY_FILTER, codigoInterno: initialArticleCode ?? '' },
     marcas: { ...EMPTY_FILTER },
@@ -492,15 +527,48 @@ export function CatalogoPublicoPage({
     }));
   }
 
-  function handleBarcodeDetected(codigoBarra: string) {
-    setCheckoutStep('catalogo');
-    setActiveList('articulos');
-    setKeepInitialFocus(false);
-    setCategoryFilters([]);
-    setFilters((current) => ({
-      ...current,
-      articulos: { ...EMPTY_FILTER, codigoBarra: codigoBarra.trim() },
-    }));
+  function handleBarcodeDetected(value: string) {
+    const codigoInterno = getCatalogoProductCodeFromQr(value);
+    if (!codigoInterno && isHttpUrl(value)) {
+      scanLookupSequence.current += 1;
+      setScannedArticle(null);
+      setScannedArticleMessage(null);
+      setShowScanNotFound(true);
+      return true;
+    }
+
+    const barcode = value.trim();
+    const lookupSequence = ++scanLookupSequence.current;
+    setScannedArticle(null);
+    setShowScanNotFound(false);
+    setScannedArticleMessage('Buscando el artículo…');
+    void getCatalogoPublicoPage(
+      empresa.id,
+      'articulos',
+      0,
+      codigoInterno ? { codigoInterno } : { codigoBarra: barcode },
+    )
+      .then((page) => {
+        if (lookupSequence !== scanLookupSequence.current) return;
+        const article = page.records.find((record) =>
+          codigoInterno
+            ? String(record.codigo_interno) === codigoInterno
+            : record.codigo_barra?.trim() === barcode,
+        );
+        setScannedArticle(article ?? null);
+        setScannedArticleMessage(
+          article ? null : 'No se encontró el artículo leído.',
+        );
+        setScannedArticleMessage(null);
+        setShowScanNotFound(!article);
+      })
+      .catch(() => {
+        if (lookupSequence !== scanLookupSequence.current) return;
+        setScannedArticle(null);
+        setScannedArticleMessage('No se pudo cargar el artículo. Intentá nuevamente.');
+        setScanResumeSignal((current) => current + 1);
+      });
+    return true;
   }
 
   function toggleCategoryFilter(
@@ -552,14 +620,53 @@ export function CatalogoPublicoPage({
         currentPage="catalogo"
         compact={compactHeader}
         showContactDetails
-        rightAction={
+          rightAction={
           empresa.incluirCodigoBarra &&
           initialView === 'catalogo' &&
           checkoutStep === 'catalogo' ? (
-            <BarcodeScannerButton
-              onDetected={handleBarcodeDetected}
-              className="absolute right-0 top-1"
-            />
+            <>
+              <BarcodeScannerButton
+                onDetected={handleBarcodeDetected}
+                detectedMessage={scannedArticleMessage}
+                resumeSignal={scanResumeSignal}
+                onClose={() => {
+                  scanLookupSequence.current += 1;
+                  setScannedArticle(null);
+                  setShowScanNotFound(false);
+                  setScannedArticleMessage(null);
+                }}
+                className="absolute right-0 top-1"
+              />
+              {scannedArticle ? (
+                <CatalogoRegistroDetalleModal
+                  articulo={scannedArticle}
+                  shareUrl={null}
+                  onCartAction={
+                    empresa.tieneCarrito && !isArticleUnavailable(scannedArticle)
+                      ? () => toggleCartItem(scannedArticle)
+                      : undefined
+                  }
+                  isAddedToCart={cartItems.some(
+                    (item) => String(item.articulo.id) === String(scannedArticle.id),
+                  )}
+                  mostrarImagen={empresa.imagenesEnArticulos}
+                  toleranciaMinDias={empresa.toleranciaMinDias}
+                  toleranciaMaxDias={empresa.toleranciaMaxDias}
+                  onClose={() => {
+                    setScannedArticle(null);
+                    setScanResumeSignal((current) => current + 1);
+                  }}
+                />
+              ) : null}
+              {showScanNotFound ? (
+                <CatalogoArticuloNoEncontradoModal
+                  onClose={() => {
+                    setShowScanNotFound(false);
+                    setScanResumeSignal((current) => current + 1);
+                  }}
+                />
+              ) : null}
+            </>
           ) : null
         }
       />

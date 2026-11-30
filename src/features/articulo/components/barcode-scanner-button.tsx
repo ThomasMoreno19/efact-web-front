@@ -11,6 +11,7 @@ import {
 } from '@/features/articulo/utils/estimate-barcode-region';
 
 const NATIVE_BARCODE_FORMATS = [
+  'qr_code',
   'codabar',
   'code_39',
   'code_93',
@@ -42,9 +43,15 @@ type BarcodeOcrStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
 
 export function BarcodeScannerButton({
   onDetected,
+  onClose,
+  detectedMessage,
+  resumeSignal = 0,
   className = '',
 }: {
-  onDetected: (value: string) => void;
+  onDetected: (value: string) => boolean | void;
+  onClose?: () => void;
+  detectedMessage?: string | null;
+  resumeSignal?: number;
   className?: string;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -53,16 +60,20 @@ export function BarcodeScannerButton({
   const controlsRef = useRef<IScannerControls | null>(null);
   const cameraRequestRef = useRef<Promise<MediaStream> | null>(null);
   const onDetectedRef = useRef(onDetected);
+  const onCloseRef = useRef(onClose);
+  const resumeScanRef = useRef<() => void>(() => undefined);
   const barcodeRegionRef = useRef<BarcodeRegionEstimate | null>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
   const [isCameraActive, setIsCameraActive] = useState(false);
+  const [isCodeDetected, setIsCodeDetected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ocrStatus, setOcrStatus] = useState<BarcodeOcrStatus>('idle');
   const [barcodeRegion, setBarcodeRegion] = useState<BarcodeRegionEstimate | null>(null);
   const backdropDismissProps = useDialogBackdropDismiss(closeScanner);
 
   onDetectedRef.current = onDetected;
+  onCloseRef.current = onClose;
 
   function updateBarcodeRegion(region: BarcodeRegionEstimate | null) {
     barcodeRegionRef.current = region;
@@ -75,6 +86,10 @@ export function BarcodeScannerButton({
     if (isOpen && !dialog.open) dialog.showModal();
     if (!isOpen && dialog.open) dialog.close();
   }, [isOpen]);
+
+  useEffect(() => {
+    if (resumeSignal > 0) resumeScanRef.current();
+  }, [resumeSignal]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -93,8 +108,10 @@ export function BarcodeScannerButton({
     let ocrWorker: BarcodeOcrWorker | null = null;
     let ocrWorkerPromise: Promise<BarcodeOcrWorker> | null = null;
     let isOcrRunning = false;
+    let shouldTerminateOcrWorker = false;
     let isOcrUnavailable = false;
     let nativeScanActive = false;
+    let hasDetectedCode = false;
     let zxingScannerStarted = false;
     let hasVideoStarted = false;
     let lastBarcodeRegionAt = 0;
@@ -119,6 +136,10 @@ export function BarcodeScannerButton({
 
     function stopOcrWorker() {
       if (ocrTimeout) clearTimeout(ocrTimeout);
+      if (isOcrRunning) {
+        shouldTerminateOcrWorker = true;
+        return;
+      }
       const worker = ocrWorker;
       ocrWorker = null;
       if (worker) void worker.terminate().catch(() => undefined);
@@ -201,7 +222,7 @@ export function BarcodeScannerButton({
           ocrWorkerPromise = createBarcodeOcrWorker();
         }
         const worker = ocrWorker ?? await ocrWorkerPromise;
-        if (!isActive) {
+        if (!isActive || hasDetectedCode) {
           await worker.terminate().catch(() => undefined);
           return;
         }
@@ -263,13 +284,19 @@ export function BarcodeScannerButton({
           }
         }
       } catch {
-        if (isActive && !ocrWorker) {
+        if (isActive && !hasDetectedCode && !ocrWorker) {
           isOcrUnavailable = true;
           setOcrStatus('unavailable');
         }
       } finally {
         isOcrRunning = false;
-        if (isActive && !isOcrUnavailable) {
+        if (shouldTerminateOcrWorker) {
+          shouldTerminateOcrWorker = false;
+          const worker = ocrWorker;
+          ocrWorker = null;
+          if (worker) await worker.terminate().catch(() => undefined);
+        }
+        if (isActive && !hasDetectedCode && !isOcrUnavailable) {
           ocrTimeout = setTimeout(scanBarcodeDigits, 1200);
         }
       }
@@ -288,8 +315,9 @@ export function BarcodeScannerButton({
     video.addEventListener('loadeddata', handleVideoPlaying);
 
     function handleBarcodeDetected(value: string, controls?: IScannerControls) {
-      if (!isActive) return;
-      isActive = false;
+      if (!isActive || hasDetectedCode) return;
+      hasDetectedCode = true;
+      setIsCodeDetected(true);
       nativeScanActive = false;
       if (nativeScanTimeout) clearTimeout(nativeScanTimeout);
       if (nativeFallbackTimeout) clearTimeout(nativeFallbackTimeout);
@@ -300,7 +328,12 @@ export function BarcodeScannerButton({
       controlsRef.current = null;
       setIsCameraActive(false);
       updateBarcodeRegion(null);
-      onDetectedRef.current(value);
+      const keepOpen = onDetectedRef.current(value) === true;
+      if (keepOpen) {
+        setIsCameraActive(true);
+        return;
+      }
+      isActive = false;
       setIsOpen(false);
     }
 
@@ -340,7 +373,7 @@ export function BarcodeScannerButton({
         nativeScanActive = true;
 
         async function scanFrame() {
-          if (!isActive || !nativeScanActive) return;
+          if (!isActive || !nativeScanActive || hasDetectedCode) return;
           try {
             const scanRegion = getScanRegion(
               video,
@@ -443,7 +476,7 @@ export function BarcodeScannerButton({
         const [
           {
             BarcodeFormat,
-            BrowserMultiFormatOneDReader,
+            BrowserMultiFormatReader,
             HTMLCanvasElementLuminanceSource,
           },
           { BinaryBitmap, DecodeHintType, HybridBinarizer },
@@ -461,7 +494,7 @@ export function BarcodeScannerButton({
         if (!scanContextValue) throw new Error('No se pudo preparar el área de lectura del código.');
         const scanContext = scanContextValue as CanvasRenderingContext2D;
 
-        class ExhaustiveOneDReader extends BrowserMultiFormatOneDReader {
+        class ExhaustiveMultiFormatReader extends BrowserMultiFormatReader {
           override decodeFromCanvas(canvas: HTMLCanvasElement) {
             const scanRegion = getScanRegion(
               video,
@@ -510,6 +543,7 @@ export function BarcodeScannerButton({
 
         const hints = new Map<DecodeHintType, BarcodeFormat[] | boolean>();
         hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+          BarcodeFormat.QR_CODE,
           BarcodeFormat.CODABAR,
           BarcodeFormat.CODE_39,
           BarcodeFormat.CODE_93,
@@ -521,14 +555,14 @@ export function BarcodeScannerButton({
           BarcodeFormat.UPC_E,
         ]);
         hints.set(DecodeHintType.TRY_HARDER, true);
-        const reader = new ExhaustiveOneDReader(hints, {
+        const reader = new ExhaustiveMultiFormatReader(hints, {
           delayBetweenScanAttempts: 250,
           delayBetweenScanSuccess: 250,
         });
         const controls = await reader.decodeFromVideoElement(
           video,
           (result, scanError, activeControls) => {
-            if (!isActive) return;
+            if (!isActive || hasDetectedCode) return;
             const scanErrorInfo = scanError ? getScanErrorInfo(scanError) : null;
             if (scanErrorInfo && !isRetryableScanError(scanErrorInfo.kind)) {
               activeControls.stop();
@@ -555,6 +589,18 @@ export function BarcodeScannerButton({
         handleScannerError(cause);
       }
     }
+
+    resumeScanRef.current = () => {
+      if (!isActive) return;
+      hasDetectedCode = false;
+      zxingScannerStarted = false;
+      setIsCodeDetected(false);
+      setIsCameraActive(true);
+      updateBarcodeRegion(null);
+      void startNativeScanner().then((started) => {
+        if (isActive && !started) void startZxingScanner();
+      });
+    };
 
     async function startScanner() {
       try {
@@ -595,6 +641,7 @@ export function BarcodeScannerButton({
     return () => {
       isActive = false;
       nativeScanActive = false;
+      resumeScanRef.current = () => undefined;
       if (previewTimeout) clearTimeout(previewTimeout);
       if (nativeScanTimeout) clearTimeout(nativeScanTimeout);
       if (nativeFallbackTimeout) clearTimeout(nativeFallbackTimeout);
@@ -620,6 +667,7 @@ export function BarcodeScannerButton({
     setOcrStatus('idle');
     updateBarcodeRegion(null);
     setIsCameraActive(false);
+    setIsCodeDetected(false);
     setIsStarting(true);
     setIsOpen(true);
 
@@ -662,9 +710,11 @@ export function BarcodeScannerButton({
     setIsOpen(false);
     setIsStarting(false);
     setIsCameraActive(false);
+    setIsCodeDetected(false);
     setOcrStatus('idle');
     updateBarcodeRegion(null);
     setError(null);
+    onCloseRef.current?.();
   }
 
   async function requestCameraFocus() {
@@ -693,8 +743,8 @@ export function BarcodeScannerButton({
     <>
       <button
         type="button"
-        aria-label="Escanear código de barras"
-        title="Escanear código de barras"
+        aria-label="Escanear código de barras o QR"
+        title="Escanear código de barras o QR"
         onClick={openScanner}
         className={`flex size-10 shrink-0 items-center justify-center rounded-button text-brand transition hover:text-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${className}`}
       >
@@ -735,7 +785,7 @@ export function BarcodeScannerButton({
           <div className="mb-4 flex items-start justify-between gap-4">
             <div>
               <h2 id="barcode-scanner-title" className="text-lg font-semibold">
-                Escanear código de barras
+                Escanear código de barras o QR
               </h2>
               <p className="mt-1 text-sm text-muted">
                 Centrá el código en el recuadro. Tocá la imagen para reenfocar.
@@ -765,7 +815,7 @@ export function BarcodeScannerButton({
             <div
               ref={scanGuideRef}
               aria-hidden="true"
-              className="pointer-events-none absolute inset-x-[20.6%] top-1/2 h-[16.8%] -translate-y-1/2 border-2 border-brand/80"
+              className="pointer-events-none absolute inset-x-[20.6%] top-1/2 h-[42%] -translate-y-1/2 border-2 border-brand/80"
             />
             {barcodeRegion ? (
               <svg
@@ -799,6 +849,8 @@ export function BarcodeScannerButton({
                 )}
                 {isStarting
                   ? 'Solicitando permiso e iniciando cámara…'
+                  : isCodeDetected
+                    ? detectedMessage ?? 'Código leído; procesando artículo…'
                   : barcodeRegion?.source === 'digits'
                     ? 'Dígitos impresos localizados; verificando código…'
                   : barcodeRegion
